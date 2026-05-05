@@ -1,0 +1,356 @@
+"""
+任务管理器
+负责任务的创建、执行、查询和取消
+"""
+import os
+import uuid
+import asyncio
+import shutil
+from datetime import datetime
+from typing import Optional, Dict, List
+from pathlib import Path
+
+from ..config import settings
+from ..models import TaskInfo, TaskStatus, FileTaskInfo, ProgressResponse
+from ..cache import CacheManager
+from ..utils import FileHandler, FileInfo
+from .task_queue import TaskQueue, QueuedTask
+from .task_executor import TaskExecutor
+
+
+class TaskManager:
+    """任务管理器 - 单例模式"""
+
+    _instance = None
+
+    def __new__(cls):
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+            cls._instance._initialized = False
+        return cls._instance
+
+    def __init__(self):
+        if self._initialized:
+            return
+
+        self._initialized = True
+        self.tasks: Dict[str, TaskInfo] = {}
+        self.cache_manager = CacheManager()
+        self.file_handler = FileHandler()
+        self.task_queue = TaskQueue()
+        self.executor = TaskExecutor(self.cache_manager)
+        self._running = False
+
+    async def start(self):
+        """启动任务管理器"""
+        if self._running:
+            return
+        self._running = True
+        asyncio.create_task(self._process_queue())
+
+    async def _process_queue(self):
+        """处理队列中的任务"""
+        while self._running:
+            if self.executor.is_busy:
+                await asyncio.sleep(1)
+                continue
+
+            task_item = self.task_queue.dequeue()
+            if task_item:
+                await self._execute_task(task_item)
+            else:
+                await asyncio.sleep(1)
+
+    async def _execute_task(self, task_item: QueuedTask):
+        """执行任务"""
+        task_id = task_item.task_id
+        task_info = self.tasks.get(task_id)
+        if not task_info:
+            return
+
+        task_info.status = TaskStatus.PROCESSING
+        task_info.started_at = datetime.now()
+
+        # 更新缓存状态
+        self.cache_manager.update_task_progress(
+            task_id, 0, 0, "processing"
+        )
+
+        output_base = os.path.join(settings.TASK_PATH, task_id)
+        os.makedirs(output_base, exist_ok=True)
+
+        completed_count = 0
+
+        for i, (file_info, input_path) in enumerate(zip(task_item.files, task_item.input_paths)):
+            if task_info.status == TaskStatus.CANCELLED:
+                break
+
+            file_info.status = TaskStatus.PROCESSING
+            file_info.current_step = "准备处理"
+
+            # 更新数据库
+            self.cache_manager.update_task_file_status(
+                task_id, file_info.file_md5, "processing", 0
+            )
+
+            # 如果是缓存的文件，跳过转换
+            if file_info.is_cached:
+                file_info.status = TaskStatus.COMPLETED
+                file_info.progress = 100
+                file_info.current_step = "使用缓存"
+                completed_count += 1
+                continue
+
+            # 执行转换
+            def progress_callback(tid, fmd5, progress, step):
+                file_info.progress = progress
+                file_info.current_step = step
+                self.cache_manager.update_task_file_status(tid, fmd5, "processing", progress)
+                self.cache_manager.update_file_progress(fmd5, progress, "processing")
+
+            success, result = await self.executor.execute_file_task(
+                task_id,
+                file_info,
+                input_path,
+                output_base,
+                progress_callback
+            )
+
+            if success:
+                file_info.status = TaskStatus.COMPLETED
+                file_info.progress = 100
+                file_info.current_step = "完成"
+                file_info.output_folder = result
+                completed_count += 1
+
+                # 更新缓存
+                self.cache_manager.complete_file_cache(
+                    file_info.file_md5, result, ""
+                )
+                self.cache_manager.update_task_file_status(
+                    task_id, file_info.file_md5, "completed", 100
+                )
+            else:
+                file_info.status = TaskStatus.FAILED
+                file_info.error_message = result
+                self.cache_manager.fail_file_cache(file_info.file_md5, result)
+                self.cache_manager.update_task_file_status(
+                    task_id, file_info.file_md5, "failed", 0
+                )
+
+            task_info.completed_files = completed_count
+            self.cache_manager.update_task_progress(
+                task_id, completed_count, task_info.overall_progress
+            )
+
+        # 所有文件处理完成
+        if task_info.status != TaskStatus.CANCELLED:
+            if completed_count == task_info.total_files:
+                task_info.status = TaskStatus.COMPLETED
+            elif completed_count > 0:
+                task_info.status = TaskStatus.COMPLETED  # 部分成功也算完成
+            else:
+                task_info.status = TaskStatus.FAILED
+
+        task_info.finished_at = datetime.now()
+
+        # 打包结果
+        if completed_count > 0:
+            result_zip = await self._pack_results(task_id, output_base)
+            task_info.result_zip = result_zip
+            self.cache_manager.complete_task_cache(task_id, result_zip)
+
+        # 清理临时文件
+        self._cleanup_task_files(task_id)
+
+    async def _pack_results(self, task_id: str, output_base: str) -> str:
+        """打包结果文件"""
+        result_dir = os.path.join(settings.RESULT_PATH, task_id)
+        os.makedirs(result_dir, exist_ok=True)
+        zip_path = os.path.join(result_dir, f"{task_id}.zip")
+
+        # 创建临时目录存放所有输出
+        temp_dir = os.path.join(settings.TASK_PATH, f"{task_id}_pack")
+
+        for file_info in self.tasks[task_id].files:
+            if file_info.status == TaskStatus.COMPLETED and file_info.output_folder:
+                # 复制输出目录到临时目录
+                dest = os.path.join(temp_dir, Path(file_info.output_folder).name)
+                if os.path.exists(file_info.output_folder):
+                    shutil.copytree(file_info.output_folder, dest)
+
+        # 打包
+        if os.path.exists(temp_dir):
+            self.file_handler.create_zip(temp_dir, zip_path)
+            shutil.rmtree(temp_dir)
+
+        return zip_path
+
+    def _cleanup_task_files(self, task_id: str):
+        """清理任务临时文件"""
+        task_dir = os.path.join(settings.TASK_PATH, task_id)
+        if os.path.exists(task_dir):
+            shutil.rmtree(task_dir)
+
+    async def create_task(self, files: List[tuple], source_name: str = None) -> str:
+        """
+        创建新任务
+
+        Args:
+            files: 文件列表 [(filename, file_content), ...]
+            source_name: 来源名称
+
+        Returns:
+            任务ID
+        """
+        task_id = str(uuid.uuid4())
+        upload_dir = os.path.join(settings.UPLOAD_PATH, task_id)
+        os.makedirs(upload_dir, exist_ok=True)
+
+        # 保存文件并计算MD5
+        file_infos: List[FileTaskInfo] = []
+        input_paths: List[str] = []
+        md5_list = []
+
+        for filename, content in files:
+            # 保存文件
+            file_path = os.path.join(upload_dir, filename)
+            with open(file_path, 'wb') as f:
+                f.write(content)
+
+            # 计算MD5
+            file_md5 = self.cache_manager.calculate_md5_bytes(content)
+
+            # 检查是否为压缩包
+            if self.file_handler.is_archive(filename):
+                # 解压
+                extract_dir = os.path.join(upload_dir, f"extracted_{filename}")
+                extracted_files = self.file_handler.extract_archive(file_path, extract_dir)
+
+                # 筛选可转换文件
+                for ef in extracted_files:
+                    if self.file_handler.is_convertible(ef):
+                        ef_md5 = self.cache_manager.calculate_md5(ef)
+                        ef_info = FileTaskInfo(
+                            filename=os.path.basename(ef),
+                            file_md5=ef_md5,
+                            file_ext=self.file_handler.get_file_ext(ef),
+                            file_size=os.path.getsize(ef)
+                        )
+                        file_infos.append(ef_info)
+                        input_paths.append(ef)
+                        md5_list.append(ef_md5)
+            else:
+                # 单个文件
+                if self.file_handler.is_convertible(filename):
+                    file_info = FileTaskInfo(
+                        filename=filename,
+                        file_md5=file_md5,
+                        file_ext=self.file_handler.get_file_ext(filename),
+                        file_size=len(content)
+                    )
+                    file_infos.append(file_info)
+                    input_paths.append(file_path)
+                    md5_list.append(file_md5)
+
+        if not file_infos:
+            raise ValueError("没有可转换的文件")
+
+        # 检查缓存命中
+        cached_files = self.cache_manager.check_files_cache_batch(md5_list)
+        for file_info in file_infos:
+            if file_info.file_md5 in cached_files:
+                file_info.is_cached = True
+                file_info.status = TaskStatus.COMPLETED
+                file_info.progress = 100
+            else:
+                # 创建缓存记录
+                self.cache_manager.create_file_cache(
+                    file_info.file_md5,
+                    file_info.filename,
+                    file_info.file_ext,
+                    file_info.file_size
+                )
+
+        # 创建任务信息
+        task_info = TaskInfo(
+            task_id=task_id,
+            total_files=len(file_infos),
+            completed_files=sum(1 for f in file_infos if f.is_cached),
+            files=file_infos,
+            source_name=source_name
+        )
+        self.tasks[task_id] = task_info
+
+        # 创建缓存记录
+        task_md5 = self.cache_manager.calculate_task_md5(md5_list)
+        source_type = "archive" if len(files) == 1 and self.file_handler.is_archive(files[0][0]) else "files"
+        self.cache_manager.create_task_cache(
+            task_id, task_md5, len(file_infos), source_type, source_name or ""
+        )
+
+        # 添加文件关联
+        for file_info in file_infos:
+            self.cache_manager.add_task_file(
+                task_id,
+                file_info.file_md5,
+                file_info.filename,
+                file_info.file_ext,
+                file_info.file_size,
+                file_info.is_cached
+            )
+
+        # 加入队列
+        task_item = QueuedTask(
+            task_id=task_id,
+            files=file_infos,
+            input_paths=input_paths,
+            output_dir=os.path.join(settings.TASK_PATH, task_id)
+        )
+        self.task_queue.enqueue(task_item)
+
+        return task_id
+
+    def get_task(self, task_id: str) -> Optional[TaskInfo]:
+        """获取任务信息"""
+        return self.tasks.get(task_id)
+
+    def get_progress(self, task_id: str) -> Optional[ProgressResponse]:
+        """获取任务进度"""
+        task_info = self.tasks.get(task_id)
+        if not task_info:
+            return None
+
+        return ProgressResponse(
+            task_id=task_id,
+            status=task_info.status,
+            total_files=task_info.total_files,
+            completed_files=task_info.completed_files,
+            overall_progress=task_info.overall_progress,
+            current_file=task_info.current_file
+        )
+
+    def cancel_task(self, task_id: str) -> bool:
+        """取消任务"""
+        task_info = self.tasks.get(task_id)
+        if not task_info:
+            return False
+
+        if task_info.status in [TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED]:
+            return False
+
+        # 从队列移除
+        self.task_queue.remove(task_id)
+
+        # 取消当前执行
+        if self.executor.current_task_id == task_id:
+            self.executor.cancel_current_task()
+
+        task_info.status = TaskStatus.CANCELLED
+        task_info.finished_at = datetime.now()
+
+        return True
+
+    def get_queue_position(self, task_id: str) -> int:
+        """获取任务在队列中的位置"""
+        return self.task_queue.get_position(task_id)
