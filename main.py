@@ -21,7 +21,9 @@ async def lifespan(app: FastAPI):
     print(f"服务启动: http://{settings.HOST}:{settings.PORT}")
     yield
     # 关闭时
-    print("服务关闭")
+    print("服务关闭中...")
+    task_manager.shutdown()
+    print("服务已关闭")
 
 
 app = FastAPI(

@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Optional, Callable
 
-from ..config import settings
+from converter_service.config import settings
 
 
 class OfficeToPdfConverter:

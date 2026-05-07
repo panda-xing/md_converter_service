@@ -1,0 +1,62 @@
+参考office_to_pdf.py和run_mineru.py 写一个服务fastapi 编写
+输入是文件或者文件夹压缩包（网络请求上传的二进制文件，有每个文件名称文件类型的），
+输出是一个文件夹zip压缩包， 每个文件夹对应一个 "-o", output_dir
+步骤
+对 判断文件（如果是文件进行解压然后逐一进行）是否为， word_exts或者 ppt_exts  或者pdf, 把是的转化为pdf
+然后进行pdf转换md
+
+
+api 接收到文件或者文件夹后进行任务排布，进行逐一执行，
+然后可以查询进度总进度（文件），当前文件的进度（通过mineru 日志查询）
+成功后
+有一个返回值查询的result api
+
+
+任务管理：
+有任务执行器（进程管理执行任务，可以超时杀死的）
+任务排布器
+主循环任务执行（一次执行只有一个mineru任务）
+任务结果查询器
+等需要的内容
+
+
+还有就是需要做一个简单的缓存，考虑检查上传文件的md5值，进行储存，有几个数据表，md5值，文件名,任务进度，查询结果的位置等方便md5命中后续直接返回缓存的结果，数据结构表请进行设计一下
+cd "d:/BaiduNetdiskDownload/八斗宋老师2026" && curl -s -X POST http://localhost:8002/api/task/9372802d-3938-4ad3-84f5-591c9c484efe/cancel
+
+请先写一个规划
+
+
+mineru处理单个文件的流程在这里要提取出单个文件的进度查询
+C:\ProgramData\miniconda3\envs\mineru\Lib\site-packages\requests\__init__.py:113: RequestsDependencyWarning: urllib3 (2.6.3) or chardet (6.0.0dev0)/charset_normalizer (3.4.4) doesn't match a supported version!
+  warnings.warn(
+2026-05-05 19:52:21.492 | INFO     | mineru.utils.engine_utils:get_vlm_engine:32 - Using transformers as the inference engine for VLM.
+2026-05-05 19:53:09.900 | INFO     | mineru.backend.vlm.utils:set_default_batch_size:103 - gpu_memory: 16 GB, batch_size: 8
+2026-05-05 19:53:09.901 | INFO     | mineru.backend.vlm.vlm_analyze:get_model:218 - get transformers predictor cost: 46.07s
+2026-05-05 19:53:09.982 | INFO     | mineru.backend.hybrid.hybrid_analyze:get_batch_ratio:365 - hybrid batch ratio (auto, vram=16GB): 8
+
+Predict:   0%|          | 0/1 [00:00<?, ?it/s]
+Predict: 100%|��������������������| 1/1 [00:13<00:00, 13.14s/it]
+Predict: 100%|��������������������| 1/1 [00:13<00:00, 13.14s/it]
+
+Predict: 0it [00:00, ?it/s]
+Predict: 0it [00:00, ?it/s]
+
+MFD Predict:   0%|          | 0/1 [00:00<?, ?it/s]
+MFD Predict: 100%|��������������������| 1/1 [00:00<00:00,  2.98it/s]
+MFD Predict: 100%|��������������������| 1/1 [00:00<00:00,  2.98it/s]
+
+MFR Predict: 0it [00:00, ?it/s]
+MFR Predict: 0it [00:00, ?it/s]
+
+OCR-det:   0%|          | 0/1 [00:00<?, ?it/s]
+OCR-det: 100%|��������������������| 1/1 [00:00<00:00,  4.00it/s]
+OCR-det: 100%|��������������������| 1/1 [00:00<00:00,  4.00it/s]
+2026-05-05 19:56:14.748 | INFO     | mineru.cli.common:_process_output:168 - local output dir is D:\BaiduNetdiskDownload\�˶�����ʦ2026\docs\test\hybrid_auto
+==================================================
+✓ 完成: test.pdf
+
+==================================================
+全部完成: 1/1 个文件处理成功
+
+阅读D:\codes\panda_vault\learn\GPU任务队列系统设计方案.md
+对本项目进行重构调用muberu和office_to_pdf都用这个方案里面的子进程，单独调用的示例在test\office_to_pdf.py，test\run_mineru.py

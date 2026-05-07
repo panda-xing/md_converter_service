@@ -11,7 +11,7 @@ from typing import Optional, Callable, Tuple
 from dataclasses import dataclass
 from enum import Enum
 
-from ..config import settings
+from converter_service.config import settings
 
 
 class MinerUStage(Enum):
