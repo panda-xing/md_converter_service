@@ -109,21 +109,25 @@ class TaskManager:
             if task_info:
                 for f in task_info.files:
                     if f.file_md5 == msg.file_md5:
-                        if msg.success:
+                        if msg.success and msg.output_path:
+                            # 将结果保存到缓存目录
+                            cache_dir = os.path.join(settings.CACHE_PATH, msg.file_md5)
+                            if os.path.exists(cache_dir):
+                                shutil.rmtree(cache_dir)
+                            shutil.copytree(msg.output_path, cache_dir)
+
                             f.status = TaskStatus.COMPLETED
                             f.progress = 100
                             f.current_step = "完成"
                             f.output_folder = msg.output_path
+
+                            # 更新缓存，使用持久化的缓存目录路径
+                            self.cache_manager.complete_file_cache(
+                                msg.file_md5, cache_dir, ""
+                            )
                         else:
                             f.status = TaskStatus.FAILED
                             f.error_message = msg.error_message
-
-                        # 更新缓存
-                        if msg.success:
-                            self.cache_manager.complete_file_cache(
-                                msg.file_md5, msg.output_path, ""
-                            )
-                        else:
                             self.cache_manager.fail_file_cache(
                                 msg.file_md5, msg.error_message
                             )
@@ -178,10 +182,11 @@ class TaskManager:
 
             # 如果是缓存的文件，跳过转换
             if file_info.is_cached:
+                # output_folder 已在 create_task 中设置
                 file_info.status = TaskStatus.COMPLETED
                 file_info.progress = 100
                 file_info.current_step = "使用缓存"
-                task_info.completed_files += 1
+                # completed_files 已在 create_task 中计算，无需增加
                 continue
 
             # 提交任务到调度器
@@ -237,8 +242,9 @@ class TaskManager:
         # 打包结果
         if task_info.completed_files > 0:
             result_zip = await self._pack_results(task_id, output_base)
-            task_info.result_zip = result_zip
-            self.cache_manager.complete_task_cache(task_id, result_zip)
+            if result_zip:
+                task_info.result_zip = result_zip
+                self.cache_manager.complete_task_cache(task_id, result_zip)
 
         # 清理临时文件
         self._cleanup_task_files(task_id)
@@ -251,20 +257,37 @@ class TaskManager:
 
         # 创建临时目录存放所有输出
         temp_dir = os.path.join(settings.TASK_PATH, f"{task_id}_pack")
+        os.makedirs(temp_dir, exist_ok=True)
+
+        has_output = False
+        used_names = {}  # 用于避免同名冲突
 
         for file_info in self.tasks[task_id].files:
             if file_info.status == TaskStatus.COMPLETED and file_info.output_folder:
-                # 复制输出目录到临时目录
-                dest = os.path.join(temp_dir, Path(file_info.output_folder).name)
                 if os.path.exists(file_info.output_folder):
+                    # 获取原始文件名（不含扩展名）
+                    base_name = Path(file_info.filename).stem
+                    # 处理同名冲突
+                    if base_name in used_names:
+                        used_names[base_name] += 1
+                        dest_name = f"{base_name}_{used_names[base_name]}"
+                    else:
+                        used_names[base_name] = 0
+                        dest_name = base_name
+
+                    dest = os.path.join(temp_dir, dest_name)
                     shutil.copytree(file_info.output_folder, dest)
+                    has_output = True
 
         # 打包
-        if os.path.exists(temp_dir):
+        if has_output:
             self.file_handler.create_zip(temp_dir, zip_path)
+
+        # 清理临时目录
+        if os.path.exists(temp_dir):
             shutil.rmtree(temp_dir)
 
-        return zip_path
+        return zip_path if os.path.exists(zip_path) else None
 
     def _cleanup_task_files(self, task_id: str):
         """清理任务临时文件"""
@@ -340,9 +363,24 @@ class TaskManager:
         cached_files = self.cache_manager.check_files_cache_batch(md5_list)
         for file_info in file_infos:
             if file_info.file_md5 in cached_files:
-                file_info.is_cached = True
-                file_info.status = TaskStatus.COMPLETED
-                file_info.progress = 100
+                cached_data = cached_files[file_info.file_md5]
+                # 使用持久化的缓存目录路径
+                cache_dir = os.path.join(settings.CACHE_PATH, file_info.file_md5)
+                if os.path.exists(cache_dir):
+                    file_info.is_cached = True
+                    file_info.status = TaskStatus.COMPLETED
+                    file_info.progress = 100
+                    file_info.output_folder = cache_dir
+                    file_info.current_step = "使用缓存"
+                else:
+                    # 缓存目录不存在，需要重新处理
+                    file_info.is_cached = False
+                    self.cache_manager.create_file_cache(
+                        file_info.file_md5,
+                        file_info.filename,
+                        file_info.file_ext,
+                        file_info.file_size
+                    )
             else:
                 # 创建缓存记录
                 self.cache_manager.create_file_cache(

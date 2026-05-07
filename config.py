@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     UPLOAD_PATH: str = Field(default_factory=lambda: os.path.join(os.path.dirname(os.path.abspath(__file__)), "storage", "uploads"))
     TASK_PATH: str = Field(default_factory=lambda: os.path.join(os.path.dirname(os.path.abspath(__file__)), "storage", "tasks"))
     RESULT_PATH: str = Field(default_factory=lambda: os.path.join(os.path.dirname(os.path.abspath(__file__)), "storage", "results"))
+    CACHE_PATH: str = Field(default_factory=lambda: os.path.join(os.path.dirname(os.path.abspath(__file__)), "storage", "cache"))
 
     # MinerU 配置
     MINERU_EXE: str = r"C:\ProgramData\miniconda3\envs\mineru\Scripts\mineru.exe"
@@ -60,7 +61,7 @@ class Settings(BaseSettings):
 
     def ensure_dirs(self):
         """确保所有必要目录存在"""
-        for path in [self.STORAGE_PATH, self.UPLOAD_PATH, self.TASK_PATH, self.RESULT_PATH]:
+        for path in [self.STORAGE_PATH, self.UPLOAD_PATH, self.TASK_PATH, self.RESULT_PATH, self.CACHE_PATH]:
             os.makedirs(path, exist_ok=True)
 
     class Config:
